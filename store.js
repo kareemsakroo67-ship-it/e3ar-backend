@@ -17,6 +17,7 @@ async function init() {
       ssl: /railway\.internal/.test(process.env.DATABASE_URL) ? false : { rejectUnauthorized: false },
     });
     await pool.query('CREATE TABLE IF NOT EXISTS kv (key text PRIMARY KEY, val jsonb NOT NULL)');
+    await pool.query('CREATE TABLE IF NOT EXISTS id_docs (user_id text NOT NULL, kind text NOT NULL, data bytea NOT NULL, created_at timestamptz DEFAULT now(), PRIMARY KEY (user_id, kind))');
     await pool.query('CREATE TABLE IF NOT EXISTS images (id text PRIMARY KEY, mime text NOT NULL, data bytea NOT NULL, created_at timestamptz DEFAULT now())');
     const r = await pool.query("SELECT val FROM kv WHERE key='state'");
     if (r.rows[0]) state = { ...EMPTY(), ...r.rows[0].val };
@@ -67,4 +68,26 @@ async function deleteImage(id) {
   const p = path.join(path.dirname(file), 'img', id + '.jpg'); if (fs.existsSync(p)) fs.unlinkSync(p);
 }
 
-module.exports = { saveImage, getImage, deleteImage, init, save, flush, get: () => state };
+// Private ID documents: never served by the public image route. Admin-only reads.
+const KINDS = ['front', 'back', 'selfie'];
+const privDir = () => path.join(path.dirname(file), 'private');
+async function saveIdDocs(userId, docs) {
+  if (!/^[a-f0-9]{16}$/.test(userId)) throw new Error('bad id');
+  await deleteIdDocs(userId);
+  for (const k of KINDS) {
+    if (pool) await pool.query('INSERT INTO id_docs(user_id,kind,data) VALUES($1,$2,$3)', [userId, k, docs[k]]);
+    else { fs.mkdirSync(privDir(), { recursive: true, mode: 0o700 }); fs.writeFileSync(path.join(privDir(), userId + '-' + k + '.jpg'), docs[k], { mode: 0o600 }); }
+  }
+}
+async function getIdDoc(userId, kind) {
+  if (!/^[a-f0-9]{16}$/.test(userId) || !KINDS.includes(kind)) return null;
+  if (pool) { const r = await pool.query('SELECT data FROM id_docs WHERE user_id=$1 AND kind=$2', [userId, kind]); return r.rows[0] ? r.rows[0].data : null; }
+  const p = path.join(privDir(), userId + '-' + kind + '.jpg'); return fs.existsSync(p) ? fs.readFileSync(p) : null;
+}
+async function deleteIdDocs(userId) {
+  if (!/^[a-f0-9]{16}$/.test(userId)) return;
+  if (pool) { await pool.query('DELETE FROM id_docs WHERE user_id=$1', [userId]); return; }
+  for (const k of KINDS) { const p = path.join(privDir(), userId + '-' + k + '.jpg'); if (fs.existsSync(p)) fs.unlinkSync(p); }
+}
+
+module.exports = { saveIdDocs, getIdDoc, deleteIdDocs, saveImage, getImage, deleteImage, init, save, flush, get: () => state };
