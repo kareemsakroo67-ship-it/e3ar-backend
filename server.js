@@ -200,6 +200,19 @@ const hoStage = (b, st, me) => {
   return { photos: (h.photos || []).length, at: new Date(h.createdAt).toISOString(), confirmed: !!h.confirmedAt, confirmedAt: h.confirmedAt || null, pending: !!live, code: live && me && h.byId === me.id ? h.code : undefined };
 };
 const bookingView = (b, me) => { const { ho, ownerPhone, ...rest } = b; return { ...rest, handover: { pickup: hoStage(b, 'pickup', me), ret: hoStage(b, 'return', me) } }; };
+// Writes new bookings to the database right away. If the DB refuses (overlap constraint, 23P01) the in-memory
+// change is undone, the wallet is restored, and the caller gets a 409. Nothing is half-booked.
+async function persistBookings(user, bs, res) {
+  if (!store.isRelational()) { store.save(); return true; }
+  try { await store.commit(); return true; }
+  catch (e) {
+    for (const b of bs) { S.bookings = S.bookings.filter((x) => x.id !== b.id); S.tx = S.tx.filter((t) => t.ref !== b.id); user.wallet += b.total; }
+    const overlap = e && e.code === '23P01';
+    if (!overlap) console.error('booking persist failed', e && e.message);
+    res.status(overlap ? 409 : 500).json({ error: overlap ? 'المنتج اتحجز في نفس الوقت. جرّب تاريخ تاني' : 'تعذر حفظ الحجز، جرّب تاني' });
+    return false;
+  }
+}
 const isDate = (x) => /^\d{4}-\d{2}-\d{2}$/.test(x) && !isNaN(Date.parse(x + 'T00:00:00Z')) && new Date(x + 'T00:00:00Z').toISOString().slice(0, 10) === x;
 // Validates a booking and returns { err:[status,msg] } or { item, start, end, days, rent, total }.
 // disc is a percent off the rent (bundles only); the deposit is never discounted.
@@ -223,11 +236,12 @@ const commitBooking = (user, p, bundleId) => {
   S.bookings.unshift(b); ledger(user.id, 'booking', -total, `حجز ${item.title}`, b.id);
   return b;
 };
-app.post('/api/bookings', auth, limit('book', 30, 3600e3), (req, res) => {
+app.post('/api/bookings', auth, limit('book', 30, 3600e3), async (req, res) => {
   const p = planBooking(req.user, S.items.find((x) => x.id === req.body.itemId), req.body.start, req.body.days);
   if (p.err) return res.status(p.err[0]).json({ error: p.err[1] });
   if (req.user.wallet < p.total) return res.status(402).json({ error: `رصيدك ${req.user.wallet} ج والمطلوب ${p.total} ج. اشحن المحفظة الأول` });
-  const b = commitBooking(req.user, p); store.save();
+  const b = commitBooking(req.user, p);
+  if (!(await persistBookings(req.user, [b], res))) return;
   res.json({ booking: bookingView(b), wallet: req.user.wallet });
 });
 
@@ -258,7 +272,7 @@ app.delete('/api/bundles/:id', auth, (req, res) => {
   S.bundles.splice(i, 1); store.save(); res.json({ ok: true });
 });
 // All-or-nothing: every item must be free for the dates and the wallet must cover the whole total.
-app.post('/api/bundles/:id/book', auth, limit('bnb', 15, 3600e3), (req, res) => {
+app.post('/api/bundles/:id/book', auth, limit('bnb', 15, 3600e3), async (req, res) => {
   const bn = (S.bundles || []).find((b) => b.id === req.params.id);
   const v = bn && bundleView(bn, req.user);
   if (!v) return res.status(404).json({ error: 'الباقة مش موجودة' });
@@ -266,7 +280,8 @@ app.post('/api/bundles/:id/book', auth, limit('bnb', 15, 3600e3), (req, res) => 
   for (const it of v.items) { const p = planBooking(req.user, S.items.find((x) => x.id === it.id), req.body.start, req.body.days, bn.discount); if (p.err) return res.status(p.err[0]).json({ error: p.err[1] }); plans.push(p); }
   const total = plans.reduce((a, p) => a + p.total, 0);
   if (req.user.wallet < total) return res.status(402).json({ error: `رصيدك ${req.user.wallet} ج والمطلوب ${total} ج. اشحن المحفظة الأول` });
-  const bs = plans.map((p) => commitBooking(req.user, p, bn.id)); store.save();
+  const bs = plans.map((p) => commitBooking(req.user, p, bn.id));
+  if (!(await persistBookings(req.user, bs, res))) return;
   res.json({ bookings: bs.map((b) => bookingView(b)), total, wallet: req.user.wallet });
 });
 const settle = (b, status) => {
@@ -461,7 +476,9 @@ app.post('/api/admin/bookings/:id/cancel', isAdmin, (req, res) => {
   if (!b || b.status !== 'CONFIRMED') return res.status(409).json({ error: 'الحجز مش نشط' });
   settle(b, 'CANCELLED'); store.save(); res.json({ ok: true });
 });
-// Read-only export of the in-memory state for backups (admin key required).
+app.get('/api/admin/migration', isAdmin, async (req, res) => { try { res.json(await store.status()); } catch (e) { res.status(500).json({ error: e.message }); } });
+app.post('/api/admin/db-check', isAdmin, async (req, res) => { try { res.json(await store.dbCheck()); } catch (e) { res.status(500).json({ error: e.message }); } });
+// Read-only export of the in-memory state (users, items, bookings, ledger, rest) for backups.
 app.get('/api/admin/export', isAdmin, (req, res) => res.json(S));
 app.delete('/api/admin/items/:id', isAdmin, (req, res) => { const it = S.items.find((i) => i.id === req.params.id); if (it) (it.images || []).concat(it.video ? [it.video] : []).forEach((x) => store.deleteImage(x).catch(() => {})); S.items = S.items.filter((i) => i.id !== req.params.id); store.save(); res.json({ ok: true }); });
 
