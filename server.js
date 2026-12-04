@@ -146,22 +146,74 @@ const hoStage = (b, st, me) => {
   return { photos: (h.photos || []).length, at: new Date(h.createdAt).toISOString(), confirmed: !!h.confirmedAt, confirmedAt: h.confirmedAt || null, pending: !!live, code: live && me && h.byId === me.id ? h.code : undefined };
 };
 const bookingView = (b, me) => { const { ho, ownerPhone, ...rest } = b; return { ...rest, handover: { pickup: hoStage(b, 'pickup', me), ret: hoStage(b, 'return', me) } }; };
-app.post('/api/bookings', auth, limit('book', 30, 3600e3), (req, res) => {
-  const item = S.items.find((x) => x.id === req.body.itemId);
-  if (!item) return res.status(404).json({ error: 'المنتج مش موجود' });
-  if (item.ownerId === req.user.id) return res.status(400).json({ error: 'مينفعش تحجز منتجك' });
-  const start = String(req.body.start || ''), days = Math.round(Number(req.body.days));
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(start) || start < today()) return res.status(400).json({ error: 'اختار تاريخ بداية صحيح' });
-  if (!(days >= 1 && days <= 30)) return res.status(400).json({ error: 'عدد الأيام من 1 لـ 30' });
+const isDate = (x) => /^\d{4}-\d{2}-\d{2}$/.test(x) && !isNaN(Date.parse(x + 'T00:00:00Z')) && new Date(x + 'T00:00:00Z').toISOString().slice(0, 10) === x;
+// Validates a booking and returns { err:[status,msg] } or { item, start, end, days, rent, total }.
+// disc is a percent off the rent (bundles only); the deposit is never discounted.
+const planBooking = (user, item, startIn, daysIn, disc = 0) => {
+  if (!item) return { err: [404, 'المنتج مش موجود'] };
+  if (item.ownerId === user.id) return { err: [400, 'مينفعش تحجز منتجك'] };
+  const start = String(startIn || ''), days = Math.round(Number(daysIn));
+  if (!isDate(start) || start < today()) return { err: [400, 'اختار تاريخ بداية صحيح'] };
+  if (!(days >= 1 && days <= 30)) return { err: [400, 'عدد الأيام من 1 لـ 30'] };
   const end = addDays(start, days);
-  if (S.bookings.some((b) => b.itemId === item.id && b.status === 'CONFIRMED' && b.start < end && start < b.end)) return res.status(409).json({ error: 'المنتج محجوز في الفترة دي' });
-  if (item.demo && PAYMENT_MODE !== 'test') return res.status(400).json({ error: 'ده عرض تجريبي' });
-  const rent = item.price * days, total = rent + item.deposit;
-  if (req.user.wallet < total) return res.status(402).json({ error: `رصيدك ${req.user.wallet} ج والمطلوب ${total} ج. اشحن المحفظة الأول` });
-  req.user.wallet -= total;
-  const b = { id: uid(), code: 'E3AR-' + crypto.randomInt(10000, 99999), itemId: item.id, itemTitle: item.title, renterId: req.user.id, renterName: req.user.name, ownerId: item.ownerId, ownerName: item.ownerName, start, end, days, rent, deposit: item.deposit, total, commission: Math.round(rent * COMMISSION) / 100, status: 'CONFIRMED', demoItem: !!item.demo, createdAt: new Date().toISOString() };
-  S.bookings.unshift(b); ledger(req.user.id, 'booking', -total, `حجز ${item.title}`, b.id); store.save();
+  if (S.bookings.some((b) => b.itemId === item.id && b.status === 'CONFIRMED' && b.start < end && start < b.end)) return { err: [409, 'المنتج محجوز في الفترة دي: ' + item.title] };
+  if (item.demo && PAYMENT_MODE !== 'test') return { err: [400, 'ده عرض تجريبي'] };
+  const rent = Math.round(item.price * days * (100 - disc) / 100);
+  return { item, start, end, days, rent, total: rent + item.deposit };
+};
+const commitBooking = (user, p, bundleId) => {
+  const { item, start, end, days, rent, total } = p;
+  user.wallet -= total;
+  const b = { id: uid(), code: 'E3AR-' + crypto.randomInt(10000, 99999), itemId: item.id, itemTitle: item.title, renterId: user.id, renterName: user.name, ownerId: item.ownerId, ownerName: item.ownerName, start, end, days, rent, deposit: item.deposit, total, commission: Math.round(rent * COMMISSION) / 100, status: 'CONFIRMED', demoItem: !!item.demo, createdAt: new Date().toISOString() };
+  if (bundleId) b.bundleId = bundleId;
+  S.bookings.unshift(b); ledger(user.id, 'booking', -total, `حجز ${item.title}`, b.id);
+  return b;
+};
+app.post('/api/bookings', auth, limit('book', 30, 3600e3), (req, res) => {
+  const p = planBooking(req.user, S.items.find((x) => x.id === req.body.itemId), req.body.start, req.body.days);
+  if (p.err) return res.status(p.err[0]).json({ error: p.err[1] });
+  if (req.user.wallet < p.total) return res.status(402).json({ error: `رصيدك ${req.user.wallet} ج والمطلوب ${p.total} ج. اشحن المحفظة الأول` });
+  const b = commitBooking(req.user, p); store.save();
   res.json({ booking: bookingView(b), wallet: req.user.wallet });
+});
+
+// ---------- bundles: an owner groups 2-6 of their own listings at a discount ----------
+const bundleView = (bn, me) => {
+  const its = bn.itemIds.map((id) => S.items.find((i) => i.id === id)).filter(Boolean);
+  if (its.length < 2) return null;
+  const sum = its.reduce((a, i) => a + i.price, 0), dep = its.reduce((a, i) => a + i.deposit, 0);
+  return { id: bn.id, title: bn.title, desc: bn.desc, discount: bn.discount, ownerId: bn.ownerId, ownerName: bn.ownerName, mine: !!(me && me.id === bn.ownerId), ownerVerified: its[0] ? ownerVerified(its[0]) : false, sumPerDay: sum, pricePerDay: Math.round(sum * (100 - bn.discount) / 100), deposit: dep, createdAt: bn.createdAt,
+    items: its.map((i) => ({ id: i.id, title: i.title, price: i.price, image: i.images && i.images.length ? '/api/img/' + i.images[0] : i.image || null })) };
+};
+app.get('/api/bundles', softAuth, (req, res) => res.json((S.bundles || []).map((b) => bundleView(b, req.user)).filter(Boolean)));
+app.post('/api/bundles', auth, limit('bn', 10, 3600e3), (req, res) => {
+  S.bundles = S.bundles || [];
+  const title = clean(req.body.title, 60), desc = clean(req.body.desc, 200), discount = Math.round(Number(req.body.discount));
+  const ids = [...new Set(Array.isArray(req.body.itemIds) ? req.body.itemIds.map(String) : [])];
+  if (title.length < 3) return res.status(400).json({ error: 'اكتب اسم الباقة' });
+  if (!(discount >= 0 && discount <= 30)) return res.status(400).json({ error: 'الخصم من 0 لـ 30%' });
+  if (ids.length < 2 || ids.length > 6) return res.status(400).json({ error: 'اختار من 2 لـ 6 منتجات' });
+  if (!ids.every((id) => S.items.some((i) => i.id === id && i.ownerId === req.user.id && !i.demo))) return res.status(400).json({ error: 'الباقة من منتجاتك انت بس' });
+  if (S.bundles.filter((b) => b.ownerId === req.user.id).length >= 5) return res.status(429).json({ error: 'الحد الأقصى 5 باقات' });
+  const bn = { id: uid(), ownerId: req.user.id, ownerName: req.user.name, title, desc, discount, itemIds: ids, createdAt: new Date().toISOString() };
+  S.bundles.unshift(bn); store.save(); res.json(bundleView(bn, req.user));
+});
+app.delete('/api/bundles/:id', auth, (req, res) => {
+  const i = (S.bundles || []).findIndex((b) => b.id === req.params.id && b.ownerId === req.user.id);
+  if (i < 0) return res.status(404).json({ error: 'مش موجود' });
+  S.bundles.splice(i, 1); store.save(); res.json({ ok: true });
+});
+// All-or-nothing: every item must be free for the dates and the wallet must cover the whole total.
+app.post('/api/bundles/:id/book', auth, limit('bnb', 15, 3600e3), (req, res) => {
+  const bn = (S.bundles || []).find((b) => b.id === req.params.id);
+  const v = bn && bundleView(bn, req.user);
+  if (!v) return res.status(404).json({ error: 'الباقة مش موجودة' });
+  const plans = [];
+  for (const it of v.items) { const p = planBooking(req.user, S.items.find((x) => x.id === it.id), req.body.start, req.body.days, bn.discount); if (p.err) return res.status(p.err[0]).json({ error: p.err[1] }); plans.push(p); }
+  const total = plans.reduce((a, p) => a + p.total, 0);
+  if (req.user.wallet < total) return res.status(402).json({ error: `رصيدك ${req.user.wallet} ج والمطلوب ${total} ج. اشحن المحفظة الأول` });
+  const bs = plans.map((p) => commitBooking(req.user, p, bn.id)); store.save();
+  res.json({ bookings: bs.map((b) => bookingView(b)), total, wallet: req.user.wallet });
 });
 const settle = (b, status) => {
   const renter = S.users.find((u) => u.id === b.renterId), owner = S.users.find((u) => u.id === b.ownerId);
