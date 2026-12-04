@@ -8,7 +8,7 @@ const paymob = require('./paymob');
 
 const app = express();
 app.set('trust proxy', 1);
-app.use(express.json({ limit: '100kb' }));
+app.use(express.json({ limit: '4mb' }));
 const ORIGINS = (process.env.CORS_ORIGINS || 'https://kareemsakroo67-ship-it.github.io').split(',');
 app.use(cors({ origin: (o, cb) => cb(null, !o || ORIGINS.includes(o) || /^http:\/\/localhost(:\d+)?$/.test(o)) }));
 app.use((req, res, next) => { res.set('X-Content-Type-Options', 'nosniff'); next(); });
@@ -35,7 +35,7 @@ const limit = (name, max, ms) => (req, res, next) => {
 setInterval(() => hits.clear(), 3600e3).unref();
 
 const publicUser = (u) => ({ id: u.id, name: u.name, phone: u.phone, wallet: u.wallet, verification: u.verification, createdAt: u.createdAt });
-const publicItem = (i) => ({ id: i.id, title: i.title, category: i.category, price: i.price, deposit: i.deposit, location: i.location, desc: i.desc, image: i.image, ownerId: i.ownerId, ownerName: i.ownerName, demo: !!i.demo, ownerVerified: ownerVerified(i), createdAt: i.createdAt });
+const publicItem = (i) => ({ id: i.id, title: i.title, category: i.category, price: i.price, deposit: i.deposit, location: i.location, desc: i.desc, image: i.images && i.images.length ? '/api/img/' + i.images[0] : i.image, images: (i.images || []).map((x) => '/api/img/' + x), ownerId: i.ownerId, ownerName: i.ownerName, demo: !!i.demo, ownerVerified: ownerVerified(i), createdAt: i.createdAt });
 const ownerVerified = (i) => { const u = S.users.find((x) => x.id === i.ownerId); return !!u && u.verification === 'approved'; };
 
 function auth(req, res, next) {
@@ -95,21 +95,41 @@ app.get('/api/items/:id', (req, res) => {
   const busy = S.bookings.filter((b) => b.itemId === i.id && b.status === 'CONFIRMED').map((b) => ({ start: b.start, end: b.end }));
   res.json({ ...publicItem(i), busy });
 });
-app.post('/api/items', auth, limit('item', 30, 3600e3), (req, res) => {
+const MAX_PHOTOS = 4, MAX_PHOTO_BYTES = 300 * 1024;
+app.post('/api/items', auth, limit('item', 30, 3600e3), async (req, res) => {
   const b = req.body; const title = clean(b.title, 70), price = Math.round(Number(b.price));
   if (title.length < 3) return res.status(400).json({ error: 'اكتب اسم المنتج' });
   if (!(price >= 10 && price <= 100000)) return res.status(400).json({ error: 'السعر لازم يكون بين 10 و 100000 جنيه' });
   if (!CATEGORIES.includes(b.category)) return res.status(400).json({ error: 'اختار تصنيف' });
-  let image = clean(b.image, 500); if (image && !/^https:\/\//.test(image)) image = '';
+  const photos = Array.isArray(b.photos) ? b.photos : [];
+  if (photos.length > MAX_PHOTOS) return res.status(400).json({ error: 'الحد الأقصى ' + MAX_PHOTOS + ' صور' });
+  const bufs = [];
+  for (const p of photos) {
+    const m = /^data:image\/jpeg;base64,([A-Za-z0-9+/=]+)$/.exec(String(p || ''));
+    const buf = m && Buffer.from(m[1], 'base64');
+    if (!buf || buf.length < 500 || buf[0] !== 0xff || buf[1] !== 0xd8 || buf[2] !== 0xff) return res.status(400).json({ error: 'صورة غير صالحة (JPEG فقط)' });
+    if (buf.length > MAX_PHOTO_BYTES) return res.status(400).json({ error: 'الصورة كبيرة، جرّب صورة تانية' });
+    bufs.push(buf);
+  }
   const deposit = Math.max(0, Math.min(100000, Math.round(Number(b.deposit) || 0)));
-  const item = { id: uid(), title, category: b.category, price, deposit, location: clean(b.location, 40) || 'القاهرة', desc: clean(b.desc, 400), image, ownerId: req.user.id, ownerName: req.user.name, demo: false, createdAt: new Date().toISOString() };
+  const ids = [];
+  try { for (const buf of bufs) { const id = uid(); await store.saveImage(id, 'image/jpeg', buf); ids.push(id); } }
+  catch (e) { return res.status(500).json({ error: 'تعذر حفظ الصور' }); }
+  const item = { id: uid(), title, category: b.category, price, deposit, location: clean(b.location, 40) || 'القاهرة', desc: clean(b.desc, 400), images: ids, ownerId: req.user.id, ownerName: req.user.name, demo: false, createdAt: new Date().toISOString() };
   S.items.unshift(item); store.save(); res.json(publicItem(item));
+});
+app.get('/api/img/:id', async (req, res) => {
+  try {
+    const im = await store.getImage(req.params.id);
+    if (!im) return res.status(404).end();
+    res.set({ 'Content-Type': im.mime, 'Cache-Control': 'public, max-age=31536000, immutable', 'Cross-Origin-Resource-Policy': 'cross-origin' }).send(im.data);
+  } catch (e) { res.status(500).end(); }
 });
 app.delete('/api/items/:id', auth, (req, res) => {
   const i = S.items.find((x) => x.id === req.params.id);
   if (!i || i.ownerId !== req.user.id) return res.status(404).json({ error: 'مش موجود' });
   if (S.bookings.some((b) => b.itemId === i.id && b.status === 'CONFIRMED')) return res.status(409).json({ error: 'في حجوزات نشطة على المنتج ده' });
-  S.items = S.items.filter((x) => x.id !== i.id); store.save(); res.json({ ok: true });
+  S.items = S.items.filter((x) => x.id !== i.id); (i.images || []).forEach((x) => store.deleteImage(x).catch(() => {})); store.save(); res.json({ ok: true });
 });
 app.get('/api/my/items', auth, (req, res) => res.json(S.items.filter((i) => i.ownerId === req.user.id).map(publicItem)));
 
@@ -194,10 +214,21 @@ app.post('/api/webhooks/paymob', (req, res) => {
   res.sendStatus(200);
 });
 
-// ---------- verification (manual review, no ID numbers stored) ----------
-app.post('/api/verify/request', auth, (req, res) => {
+// ---------- verification: ID photos + selfie, manual admin review, images deleted after the decision ----------
+const DOC_MAX = 320 * 1024;
+const jpegBuf = (p) => {
+  const m = /^data:image\/jpeg;base64,([A-Za-z0-9+/=]+)$/.exec(String(p || ''));
+  const buf = m && Buffer.from(m[1], 'base64');
+  return buf && buf.length > 2000 && buf.length <= DOC_MAX && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff ? buf : null;
+};
+app.post('/api/verify/submit', auth, limit('verify', 5, 3600e3), async (req, res) => {
   if (req.user.verification === 'approved') return res.json({ verification: 'approved' });
-  req.user.verification = 'pending'; store.save(); res.json({ verification: 'pending' });
+  if (req.body.consent !== true) return res.status(400).json({ error: 'لازم توافق على استخدام الصور للتحقق' });
+  const docs = { front: jpegBuf(req.body.front), back: jpegBuf(req.body.back), selfie: jpegBuf(req.body.selfie) };
+  if (!docs.front || !docs.back || !docs.selfie) return res.status(400).json({ error: 'لازم 3 صور واضحة: وش البطاقة وضهرها وسيلفي' });
+  try { await store.saveIdDocs(req.user.id, docs); } catch (e) { return res.status(500).json({ error: 'تعذر حفظ الصور' }); }
+  req.user.verification = 'pending'; req.user.verifySubmittedAt = new Date().toISOString(); req.user.verifyConsentAt = req.user.verifySubmittedAt;
+  store.save(); res.json({ verification: 'pending' });
 });
 
 // ---------- leads ----------
@@ -224,11 +255,23 @@ app.get('/api/admin/stats', isAdmin, (req, res) => {
 app.get('/api/admin/bookings', isAdmin, (req, res) => res.json(S.bookings));
 app.get('/api/admin/users', isAdmin, (req, res) => res.json(S.users.map((u) => ({ ...publicUser(u), banned: u.banned, items: S.items.filter((i) => i.ownerId === u.id).length, bookings: S.bookings.filter((b) => b.renterId === u.id).length }))));
 app.get('/api/admin/leads', isAdmin, (req, res) => res.json(S.leads));
-app.post('/api/admin/users/:id/:action', isAdmin, (req, res) => {
+app.get('/api/admin/verifications', isAdmin, (req, res) => res.json(S.users.filter((u) => u.verification === 'pending').map((u) => ({ id: u.id, name: u.name, phone: u.phone, submittedAt: u.verifySubmittedAt }))));
+app.get('/api/admin/verifications/:id/:kind', isAdmin, async (req, res) => {
+  const u = S.users.find((x) => x.id === req.params.id);
+  if (!u || u.verification !== 'pending') return res.status(404).end();
+  const buf = await store.getIdDoc(u.id, req.params.kind);
+  if (!buf) return res.status(404).end();
+  res.set({ 'Content-Type': 'image/jpeg', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }).send(buf);
+});
+app.post('/api/admin/users/:id/:action', isAdmin, async (req, res) => {
   const u = S.users.find((x) => x.id === req.params.id); if (!u) return res.status(404).json({ error: 'مش موجود' });
   const a = req.params.action;
   if (a === 'ban') u.banned = true; else if (a === 'unban') u.banned = false;
-  else if (a === 'approve') u.verification = 'approved'; else if (a === 'reject') u.verification = 'none';
+  else if (a === 'approve' || a === 'reject') {
+    if (u.verification !== 'pending') return res.status(409).json({ error: 'مفيش طلب توثيق' });
+    u.verification = a === 'approve' ? 'approved' : 'none'; delete u.verifySubmittedAt;
+    try { await store.deleteIdDocs(u.id); } catch (e) { return res.status(500).json({ error: 'تعذر مسح الصور' }); }
+  }
   else return res.status(400).json({ error: 'إجراء غير معروف' });
   store.save(); res.json({ ok: true });
 });
@@ -255,10 +298,17 @@ function seed() {
   S.seeded = true; store.save();
 }
 
+// ID photos not reviewed within 14 days are deleted and the request is cleared.
+async function purgeStaleDocs() {
+  const cutoff = Date.now() - 14 * 864e5;
+  for (const u of S.users) if (u.verification === 'pending' && u.verifySubmittedAt && Date.parse(u.verifySubmittedAt) < cutoff) {
+    try { await store.deleteIdDocs(u.id); u.verification = 'none'; delete u.verifySubmittedAt; store.save(); } catch (e) {}
+  }
+}
 (async () => {
   if (!process.env.JWT_SECRET) { console.error('JWT_SECRET missing'); process.exit(1); }
   app.locals.storage = await store.init();
-  S = store.get(); seed();
+  S = store.get(); seed(); purgeStaleDocs(); setInterval(purgeStaleDocs, 6 * 3600e3).unref();
   app.listen(process.env.PORT || 5000, () => console.log('E3AR backend up, storage:', app.locals.storage));
 })();
 process.on('SIGTERM', async () => { try { await store.flush(); } catch (e) {} process.exit(0); });
