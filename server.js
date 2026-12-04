@@ -53,7 +53,7 @@ const trustOf = (userId) => {
   const t = { score, deals, cancels, verified, days, shown: deals > 0 || verified };
   _trustMap.set(userId, t); return t;
 };
-const publicItem = (i) => ({ ownerTrust: i.demo ? null : trustOf(i.ownerId), id: i.id, title: i.title, category: i.category, price: i.price, deposit: i.deposit, location: i.location, desc: i.desc, image: i.images && i.images.length ? '/api/img/' + i.images[0] : i.image, images: (i.images || []).map((x) => '/api/img/' + x), ownerId: i.ownerId, ownerName: i.ownerName, demo: !!i.demo, ownerVerified: ownerVerified(i), createdAt: i.createdAt });
+const publicItem = (i) => ({ video: i.video ? '/api/vid/' + i.video : null, ownerTrust: i.demo ? null : trustOf(i.ownerId), id: i.id, title: i.title, category: i.category, price: i.price, deposit: i.deposit, location: i.location, desc: i.desc, image: i.images && i.images.length ? '/api/img/' + i.images[0] : i.image, images: (i.images || []).map((x) => '/api/img/' + x), ownerId: i.ownerId, ownerName: i.ownerName, demo: !!i.demo, ownerVerified: ownerVerified(i), createdAt: i.createdAt });
 const ownerVerified = (i) => { const u = S.users.find((x) => x.id === i.ownerId); return !!u && u.verification === 'approved'; };
 
 function auth(req, res, next) {
@@ -148,11 +148,47 @@ app.get('/api/img/:id', async (req, res) => {
     res.set({ 'Content-Type': im.mime, 'Cache-Control': 'public, max-age=31536000, immutable', 'Cross-Origin-Resource-Policy': 'cross-origin' }).send(im.data);
   } catch (e) { res.status(500).end(); }
 });
+// ---------- short product video: one per listing, max 3MB (about 10s), stored next to the photos ----------
+const MAX_VIDEO_BYTES = 3 * 1024 * 1024;
+const vidType = (buf) => (buf.length > 12 && buf.slice(4, 8).toString() === 'ftyp' ? 'video/mp4' : buf.length > 4 && buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3 ? 'video/webm' : null);
+const isVid = (req) => /^video\/(mp4|webm)/.test(String(req.headers['content-type'] || ''));
+app.post('/api/items/:id/video', auth, limit('vid', 10, 3600e3), express.raw({ type: isVid, limit: MAX_VIDEO_BYTES }), async (req, res) => {
+  const i = S.items.find((x) => x.id === req.params.id);
+  if (!i || i.ownerId !== req.user.id || i.demo) return res.status(404).json({ error: 'مش موجود' });
+  const buf = req.body;
+  if (!Buffer.isBuffer(buf) || buf.length < 2000) return res.status(400).json({ error: 'الفيديو مش صالح' });
+  if (buf.length > MAX_VIDEO_BYTES) return res.status(413).json({ error: 'الفيديو أكبر من 3 ميجا' });
+  const mime = vidType(buf);
+  if (!mime) return res.status(400).json({ error: 'الصيغة مش مدعومة (MP4 أو WebM)' });
+  const id = uid();
+  try { await store.saveImage(id, mime, buf); } catch (e) { return res.status(500).json({ error: 'تعذر حفظ الفيديو' }); }
+  if (i.video) store.deleteImage(i.video).catch(() => {});
+  i.video = id; store.save(); res.json(publicItem(i));
+});
+app.delete('/api/items/:id/video', auth, (req, res) => {
+  const i = S.items.find((x) => x.id === req.params.id);
+  if (!i || i.ownerId !== req.user.id || !i.video) return res.status(404).json({ error: 'مفيش فيديو' });
+  store.deleteImage(i.video).catch(() => {}); i.video = null; store.save(); res.json({ ok: true });
+});
+app.get('/api/vid/:id', async (req, res) => {
+  try {
+    const v = await store.getImage(req.params.id);
+    if (!v || !/^video\//.test(v.mime)) return res.status(404).end();
+    const n = v.data.length, h = { 'Content-Type': v.mime, 'Accept-Ranges': 'bytes', 'Cache-Control': 'public, max-age=31536000, immutable', 'Cross-Origin-Resource-Policy': 'cross-origin' };
+    const m = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');
+    if (m && (m[1] || m[2])) {
+      let a = m[1] === '' ? n - Number(m[2]) : Number(m[1]), z = m[1] === '' || m[2] === '' ? n - 1 : Math.min(Number(m[2]), n - 1);
+      if (!(a >= 0 && a <= z && a < n)) return res.status(416).set('Content-Range', `bytes */${n}`).end();
+      return res.status(206).set({ ...h, 'Content-Range': `bytes ${a}-${z}/${n}`, 'Content-Length': z - a + 1 }).end(v.data.slice(a, z + 1));
+    }
+    res.set({ ...h, 'Content-Length': n }).end(v.data);
+  } catch (e) { res.status(500).end(); }
+});
 app.delete('/api/items/:id', auth, (req, res) => {
   const i = S.items.find((x) => x.id === req.params.id);
   if (!i || i.ownerId !== req.user.id) return res.status(404).json({ error: 'مش موجود' });
   if (S.bookings.some((b) => b.itemId === i.id && b.status === 'CONFIRMED')) return res.status(409).json({ error: 'في حجوزات نشطة على المنتج ده' });
-  S.items = S.items.filter((x) => x.id !== i.id); (i.images || []).forEach((x) => store.deleteImage(x).catch(() => {})); store.save(); res.json({ ok: true });
+  S.items = S.items.filter((x) => x.id !== i.id); (i.images || []).concat(i.video ? [i.video] : []).forEach((x) => store.deleteImage(x).catch(() => {})); store.save(); res.json({ ok: true });
 });
 app.get('/api/my/items', auth, (req, res) => res.json(S.items.filter((i) => i.ownerId === req.user.id).map(publicItem)));
 
@@ -425,7 +461,7 @@ app.post('/api/admin/bookings/:id/cancel', isAdmin, (req, res) => {
   if (!b || b.status !== 'CONFIRMED') return res.status(409).json({ error: 'الحجز مش نشط' });
   settle(b, 'CANCELLED'); store.save(); res.json({ ok: true });
 });
-app.delete('/api/admin/items/:id', isAdmin, (req, res) => { S.items = S.items.filter((i) => i.id !== req.params.id); store.save(); res.json({ ok: true }); });
+app.delete('/api/admin/items/:id', isAdmin, (req, res) => { const it = S.items.find((i) => i.id === req.params.id); if (it) (it.images || []).concat(it.video ? [it.video] : []).forEach((x) => store.deleteImage(x).catch(() => {})); S.items = S.items.filter((i) => i.id !== req.params.id); store.save(); res.json({ ok: true }); });
 
 
 // ---------- reverse requests ("عايز أستأجر") ----------
@@ -514,6 +550,8 @@ async function purgeStaleDocs() {
     try { await store.deleteIdDocs(u.id); u.verification = 'none'; delete u.verifySubmittedAt; store.save(); } catch (e) {}
   }
 }
+// JSON errors only: no stack traces to clients.
+app.use((err, req, res, next) => { const st = err.status || err.statusCode || 500; res.status(st).json({ error: st === 413 ? 'الملف أكبر من الحد المسموح' : st === 400 ? 'طلب غير صالح' : 'حصل خطأ في السيرفر' }); });
 (async () => {
   if (!process.env.JWT_SECRET) { console.error('JWT_SECRET missing'); process.exit(1); }
   app.locals.storage = await store.init();
