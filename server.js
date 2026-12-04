@@ -1,85 +1,264 @@
 const express = require('express');
 const cors = require('cors');
 const jwt = require('jsonwebtoken');
-const { payForBooking } = require('./paymob');
+const bcrypt = require('bcryptjs');
+const crypto = require('crypto');
+const store = require('./store');
+const paymob = require('./paymob');
+
 const app = express();
-app.use(express.json());
-app.use(cors());
+app.set('trust proxy', 1);
+app.use(express.json({ limit: '100kb' }));
+const ORIGINS = (process.env.CORS_ORIGINS || 'https://kareemsakroo67-ship-it.github.io').split(',');
+app.use(cors({ origin: (o, cb) => cb(null, !o || ORIGINS.includes(o) || /^http:\/\/localhost(:\d+)?$/.test(o)) }));
+app.use((req, res, next) => { res.set('X-Content-Type-Options', 'nosniff'); next(); });
 
-let users = [
-  {id:'1', name:'كريم س.', phone:'01012345678', wallet:1250, verified:true, banned:false},
-  {id:'2', name:'يوسف م.', phone:'01198765432', wallet:800, verified:true, banned:false},
-];
-let items = [
-  {id:'1', title:'كاميرا Canon R50', category:'كاميرات', price:350, location:'المعادي', owner:'كريم س.', rating:4.9, image:'https://images.unsplash.com/photo-1516035069371-29a1b244cc32?w=600', desc:'كاميرا بحالة ممتازة'},
-  {id:'2', title:'PS5 + دراعين', category:'جيمنج', price:400, location:'مدينة نصر', owner:'يوسف م.', rating:5.0, image:'https://images.unsplash.com/photo-1606813907291-d86efa9b94db?w=600', desc:'PS5 جديد'},
-  {id:'3', title:'دريل بوش', category:'أدوات', price:120, location:'اكتوبر', owner:'احمد ع.', rating:4.8, image:'https://images.unsplash.com/photo-1504148455328-c376907d081c?w=600', desc:'دريل احترافي'},
-  {id:'4', title:'النترا 2022', category:'سيارات', price:900, location:'التجمع', owner:'عمر خ.', rating:4.7, image:'https://images.unsplash.com/photo-1621007947382-bb3c3994e3fb?w=600', desc:'اوتوماتيك'},
-  {id:'5', title:'بدلة كلاسيك', category:'مناسبات', price:250, location:'المهندسين', owner:'Elegant', rating:4.9, image:'https://images.unsplash.com/photo-1594938298603-c8148c4dae35?w=600', desc:'مقاس L'},
-  {id:'6', title:'ايفون 15 برو', category:'كاميرات', price:500, location:'زايد', owner:'سارة ا.', rating:5.0, image:'https://images.unsplash.com/photo-1592750475338-74b7b21085ab?w=600', desc:'للتصوير'},
-];
-let bookings = [];
-let leads = [];
+const PAYMENT_MODE = process.env.PAYMENT_MODE || (paymob.enabled() ? 'live' : 'test');
+const COMMISSION = Number(process.env.COMMISSION_PCT || 15);
+const TEST_TOPUP_LIMIT = 5000;
+const CATEGORIES = ['كاميرات', 'جيمنج', 'سيارات', 'أدوات', 'مناسبات', 'إلكترونيات'];
+const uid = () => crypto.randomBytes(8).toString('hex');
+const today = () => new Date().toLocaleDateString('en-CA', { timeZone: 'Africa/Cairo' });
+const addDays = (d, n) => { const x = new Date(d + 'T00:00:00Z'); x.setUTCDate(x.getUTCDate() + n); return x.toISOString().slice(0, 10); };
+const clean = (s, max) => String(s == null ? '' : s).replace(/[<>]/g, '').trim().slice(0, max);
+const PHONE = /^01[0125]\d{8}$/;
+let S;
 
-app.get('/', (req,res)=> res.json({message:'E3AR API Running'}));
+// simple in-memory rate limit
+const hits = new Map();
+const limit = (name, max, ms) => (req, res, next) => {
+  const k = name + req.ip; const now = Date.now();
+  const arr = (hits.get(k) || []).filter((t) => now - t < ms);
+  if (arr.length >= max) return res.status(429).json({ error: 'محاولات كتير، جرّب بعد شوية' });
+  arr.push(now); hits.set(k, arr); next();
+};
+setInterval(() => hits.clear(), 3600e3).unref();
 
-app.get('/api/items', (req,res)=>{
-  const {category, q} = req.query;
-  let f = items;
-  if(category && category!=='الكل') f = f.filter(i=>i.category===category);
-  if(q) f = f.filter(i=>i.title.includes(q) || i.location.includes(q));
-  res.json(f);
+const publicUser = (u) => ({ id: u.id, name: u.name, phone: u.phone, wallet: u.wallet, verification: u.verification, createdAt: u.createdAt });
+const publicItem = (i) => ({ id: i.id, title: i.title, category: i.category, price: i.price, deposit: i.deposit, location: i.location, desc: i.desc, image: i.image, ownerId: i.ownerId, ownerName: i.ownerName, demo: !!i.demo, ownerVerified: ownerVerified(i), createdAt: i.createdAt });
+const ownerVerified = (i) => { const u = S.users.find((x) => x.id === i.ownerId); return !!u && u.verification === 'approved'; };
+
+function auth(req, res, next) {
+  const h = req.headers.authorization || '';
+  try {
+    const p = jwt.verify(h.replace(/^Bearer /, ''), process.env.JWT_SECRET);
+    const u = S.users.find((x) => x.id === p.id);
+    if (!u) return res.status(401).json({ error: 'سجّل دخول من جديد' });
+    if (u.banned) return res.status(403).json({ error: 'الحساب موقوف' });
+    req.user = u; next();
+  } catch (e) { res.status(401).json({ error: 'سجّل دخول الأول' }); }
+}
+const isAdmin = (req, res, next) => {
+  const k = process.env.ADMIN_KEY || ''; const g = String(req.headers['x-admin-key'] || '');
+  const a = Buffer.from(k), b = Buffer.from(g);
+  if (!k || a.length !== b.length || !crypto.timingSafeEqual(a, b)) return res.status(403).json({ error: 'مفتاح الأدمن غلط' });
+  next();
+};
+const tokenFor = (u) => jwt.sign({ id: u.id }, process.env.JWT_SECRET, { expiresIn: '30d' });
+const ledger = (userId, type, amount, note, ref) => S.tx.push({ id: uid(), userId, type, amount, note, ref: ref || null, at: new Date().toISOString() });
+
+app.get('/', (req, res) => res.json({ message: 'E3AR API Running', storage: S ? app.locals.storage : 'loading' }));
+app.get('/api/config', (req, res) => res.json({
+  paymentMode: PAYMENT_MODE, paymobReady: paymob.enabled(), commissionPct: COMMISSION, categories: CATEGORIES, testTopupLimit: TEST_TOPUP_LIMIT,
+  stats: { items: S.items.filter((i) => !i.demo).length, users: S.users.length, bookings: S.bookings.length },
+}));
+
+// ---------- auth ----------
+app.post('/api/auth/register', limit('reg', 10, 3600e3), (req, res) => {
+  const name = clean(req.body.name, 40), phone = clean(req.body.phone, 11), password = String(req.body.password || '');
+  if (name.length < 2) return res.status(400).json({ error: 'اكتب اسمك' });
+  if (!PHONE.test(phone)) return res.status(400).json({ error: 'رقم الموبايل لازم يكون مصري (01xxxxxxxxx)' });
+  if (password.length < 6) return res.status(400).json({ error: 'كلمة السر 6 حروف على الأقل' });
+  if (S.users.some((u) => u.phone === phone)) return res.status(409).json({ error: 'الرقم ده مسجل قبل كده' });
+  const u = { id: uid(), name, phone, passHash: bcrypt.hashSync(password, 10), wallet: 0, testTopups: 0, verification: 'none', banned: false, createdAt: new Date().toISOString() };
+  S.users.push(u); store.save();
+  res.json({ user: publicUser(u), token: tokenFor(u) });
 });
-
-app.post('/api/items', (req,res)=>{
-  const item = {id: String(Date.now()), rating:5, ...req.body};
-  items.unshift(item);
-  res.json(item);
+app.post('/api/auth/login', limit('login', 20, 900e3), (req, res) => {
+  const u = S.users.find((x) => x.phone === clean(req.body.phone, 11));
+  if (!u || !bcrypt.compareSync(String(req.body.password || ''), u.passHash)) return res.status(401).json({ error: 'الرقم أو كلمة السر غلط' });
+  if (u.banned) return res.status(403).json({ error: 'الحساب موقوف' });
+  res.json({ user: publicUser(u), token: tokenFor(u) });
 });
+app.get('/api/me', auth, (req, res) => res.json({ user: publicUser(req.user) }));
 
-app.post('/api/auth/register', (req,res)=>{
-  const {name, phone} = req.body;
-  const user = {id:String(Date.now()), name, phone, wallet:0, verified:false, banned:false};
-  users.push(user);
-  const token = jwt.sign({id:user.id}, process.env.JWT_SECRET);
-  res.json({user, token});
+// ---------- items ----------
+app.get('/api/items', (req, res) => {
+  const { category, q } = req.query; let f = S.items;
+  if (category && category !== 'الكل') f = f.filter((i) => i.category === category);
+  if (q) { const s = String(q).toLowerCase(); f = f.filter((i) => (i.title + i.location).toLowerCase().includes(s)); }
+  res.json(f.map(publicItem));
 });
-
-app.post('/api/bookings/pay', async (req,res)=>{
-  try{
-    const {amount, phone, method} = req.body;
-    const url = await payForBooking(amount, phone, method);
-    res.json({paymentUrl: url});
-  }catch(e){ res.status(500).json({error:e.message}); }
+app.get('/api/items/:id', (req, res) => {
+  const i = S.items.find((x) => x.id === req.params.id);
+  if (!i) return res.status(404).json({ error: 'مش موجود' });
+  const busy = S.bookings.filter((b) => b.itemId === i.id && b.status === 'CONFIRMED').map((b) => ({ start: b.start, end: b.end }));
+  res.json({ ...publicItem(i), busy });
 });
+app.post('/api/items', auth, limit('item', 30, 3600e3), (req, res) => {
+  const b = req.body; const title = clean(b.title, 70), price = Math.round(Number(b.price));
+  if (title.length < 3) return res.status(400).json({ error: 'اكتب اسم المنتج' });
+  if (!(price >= 10 && price <= 100000)) return res.status(400).json({ error: 'السعر لازم يكون بين 10 و 100000 جنيه' });
+  if (!CATEGORIES.includes(b.category)) return res.status(400).json({ error: 'اختار تصنيف' });
+  let image = clean(b.image, 500); if (image && !/^https:\/\//.test(image)) image = '';
+  const deposit = Math.max(0, Math.min(100000, Math.round(Number(b.deposit) || 0)));
+  const item = { id: uid(), title, category: b.category, price, deposit, location: clean(b.location, 40) || 'القاهرة', desc: clean(b.desc, 400), image, ownerId: req.user.id, ownerName: req.user.name, demo: false, createdAt: new Date().toISOString() };
+  S.items.unshift(item); store.save(); res.json(publicItem(item));
+});
+app.delete('/api/items/:id', auth, (req, res) => {
+  const i = S.items.find((x) => x.id === req.params.id);
+  if (!i || i.ownerId !== req.user.id) return res.status(404).json({ error: 'مش موجود' });
+  if (S.bookings.some((b) => b.itemId === i.id && b.status === 'CONFIRMED')) return res.status(409).json({ error: 'في حجوزات نشطة على المنتج ده' });
+  S.items = S.items.filter((x) => x.id !== i.id); store.save(); res.json({ ok: true });
+});
+app.get('/api/my/items', auth, (req, res) => res.json(S.items.filter((i) => i.ownerId === req.user.id).map(publicItem)));
 
-app.post('/api/webhooks/paymob', (req,res)=>{
-  if(req.body.obj?.success){
-    bookings.push({id:String(Date.now()), total:req.body.obj.amount_cents/100, status:'CONFIRMED', code:'E3AR-'+Math.floor(Math.random()*9000+1000), item:'حجز جديد', renter:'عميل', days:2});
+// ---------- bookings (escrow: held until the owner confirms return) ----------
+const bookingView = (b) => ({ ...b, ownerPhone: undefined });
+app.post('/api/bookings', auth, limit('book', 30, 3600e3), (req, res) => {
+  const item = S.items.find((x) => x.id === req.body.itemId);
+  if (!item) return res.status(404).json({ error: 'المنتج مش موجود' });
+  if (item.ownerId === req.user.id) return res.status(400).json({ error: 'مينفعش تحجز منتجك' });
+  const start = String(req.body.start || ''), days = Math.round(Number(req.body.days));
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(start) || start < today()) return res.status(400).json({ error: 'اختار تاريخ بداية صحيح' });
+  if (!(days >= 1 && days <= 30)) return res.status(400).json({ error: 'عدد الأيام من 1 لـ 30' });
+  const end = addDays(start, days);
+  if (S.bookings.some((b) => b.itemId === item.id && b.status === 'CONFIRMED' && b.start < end && start < b.end)) return res.status(409).json({ error: 'المنتج محجوز في الفترة دي' });
+  if (item.demo && PAYMENT_MODE !== 'test') return res.status(400).json({ error: 'ده عرض تجريبي' });
+  const rent = item.price * days, total = rent + item.deposit;
+  if (req.user.wallet < total) return res.status(402).json({ error: `رصيدك ${req.user.wallet} ج والمطلوب ${total} ج. اشحن المحفظة الأول` });
+  req.user.wallet -= total;
+  const b = { id: uid(), code: 'E3AR-' + crypto.randomInt(10000, 99999), itemId: item.id, itemTitle: item.title, renterId: req.user.id, renterName: req.user.name, ownerId: item.ownerId, ownerName: item.ownerName, start, end, days, rent, deposit: item.deposit, total, commission: Math.round(rent * COMMISSION) / 100, status: 'CONFIRMED', demoItem: !!item.demo, createdAt: new Date().toISOString() };
+  S.bookings.unshift(b); ledger(req.user.id, 'booking', -total, `حجز ${item.title}`, b.id); store.save();
+  res.json({ booking: bookingView(b), wallet: req.user.wallet });
+});
+const settle = (b, status) => {
+  const renter = S.users.find((u) => u.id === b.renterId), owner = S.users.find((u) => u.id === b.ownerId);
+  if (status === 'COMPLETED') {
+    if (renter) { renter.wallet += b.deposit; ledger(renter.id, 'deposit_return', b.deposit, `استرجاع تأمين ${b.itemTitle}`, b.id); }
+    if (owner) { const net = b.rent - b.commission; owner.wallet += net; ledger(owner.id, 'payout', net, `إيجار ${b.itemTitle} بعد العمولة`, b.id); }
+  } else if (renter) { renter.wallet += b.total; ledger(renter.id, 'refund', b.total, `إلغاء حجز ${b.itemTitle}`, b.id); }
+  b.status = status; b.settledAt = new Date().toISOString();
+};
+app.post('/api/bookings/:id/complete', auth, (req, res) => {
+  const b = S.bookings.find((x) => x.id === req.params.id);
+  if (!b || b.ownerId !== req.user.id) return res.status(404).json({ error: 'مش موجود' });
+  if (b.status !== 'CONFIRMED') return res.status(409).json({ error: 'الحجز مش نشط' });
+  if (b.start > today()) return res.status(409).json({ error: 'الحجز لسه ما بدأش' });
+  settle(b, 'COMPLETED'); store.save(); res.json({ booking: b });
+});
+app.post('/api/bookings/:id/cancel', auth, (req, res) => {
+  const b = S.bookings.find((x) => x.id === req.params.id);
+  if (!b || (b.renterId !== req.user.id && b.ownerId !== req.user.id)) return res.status(404).json({ error: 'مش موجود' });
+  if (b.status !== 'CONFIRMED') return res.status(409).json({ error: 'الحجز مش نشط' });
+  if (b.renterId === req.user.id && b.ownerId !== req.user.id && b.start <= today()) return res.status(409).json({ error: 'الإلغاء متاح قبل يوم البداية بس' });
+  settle(b, 'CANCELLED'); store.save(); res.json({ booking: b, wallet: req.user.wallet });
+});
+app.get('/api/my/bookings', auth, (req, res) => res.json({
+  rented: S.bookings.filter((b) => b.renterId === req.user.id).map(bookingView),
+  received: S.bookings.filter((b) => b.ownerId === req.user.id).map(bookingView),
+}));
+app.get('/api/my/transactions', auth, (req, res) => res.json(S.tx.filter((t) => t.userId === req.user.id).slice(-50).reverse()));
+
+// ---------- wallet ----------
+app.post('/api/wallet/test-topup', auth, (req, res) => {
+  if (PAYMENT_MODE !== 'test') return res.status(400).json({ error: 'الوضع التجريبي مقفول' });
+  const amt = Math.round(Number(req.body.amount));
+  if (![100, 500, 1000].includes(amt)) return res.status(400).json({ error: 'مبلغ غير صالح' });
+  if ((req.user.testTopups || 0) + amt > TEST_TOPUP_LIMIT) return res.status(400).json({ error: 'وصلت للحد الأقصى للرصيد التجريبي' });
+  req.user.testTopups = (req.user.testTopups || 0) + amt; req.user.wallet += amt;
+  ledger(req.user.id, 'test_topup', amt, 'رصيد تجريبي (مش فلوس حقيقية)'); store.save();
+  res.json({ wallet: req.user.wallet });
+});
+app.post('/api/wallet/paymob', auth, async (req, res) => {
+  if (!paymob.enabled()) return res.status(503).json({ error: 'الدفع الحقيقي لسه ما اتفعلش' });
+  const amt = Math.round(Number(req.body.amount));
+  if (!(amt >= 10 && amt <= 20000)) return res.status(400).json({ error: 'المبلغ من 10 لـ 20000 ج' });
+  try {
+    const ref = uid(); S.tx.push({ id: ref, userId: req.user.id, type: 'paymob_pending', amount: amt, note: 'شحن عبر Paymob', ref: null, at: new Date().toISOString() });
+    const url = await paymob.createPayment({ amountEgp: amt, phone: req.user.phone, name: req.user.name, method: req.body.method === 'wallet' ? 'wallet' : 'card', merchantOrderId: ref });
+    store.save(); res.json({ paymentUrl: url });
+  } catch (e) { res.status(502).json({ error: 'تعذر بدء الدفع' }); }
+});
+app.post('/api/webhooks/paymob', (req, res) => {
+  const obj = req.body && req.body.obj;
+  if (!paymob.verifyHmac(obj, req.query.hmac)) return res.sendStatus(401);
+  if (obj.success === true && obj.pending === false) {
+    const pend = S.tx.find((t) => t.id === obj.order.merchant_order_id && t.type === 'paymob_pending');
+    const done = S.tx.some((t) => t.type === 'paymob_topup' && t.ref === String(obj.id));
+    if (pend && !done && pend.amount * 100 === obj.amount_cents) {
+      const u = S.users.find((x) => x.id === pend.userId);
+      if (u) { u.wallet += pend.amount; ledger(u.id, 'paymob_topup', pend.amount, 'شحن عبر Paymob', String(obj.id)); store.save(); }
+    }
   }
   res.sendStatus(200);
 });
 
-app.post('/api/leads', (req,res)=>{
-  leads.push(req.body);
-  res.json({ok:true, count: leads.length});
+// ---------- verification (manual review, no ID numbers stored) ----------
+app.post('/api/verify/request', auth, (req, res) => {
+  if (req.user.verification === 'approved') return res.json({ verification: 'approved' });
+  req.user.verification = 'pending'; store.save(); res.json({ verification: 'pending' });
 });
 
-app.post('/api/verify', (req,res)=>{
-  const {nationalId} = req.body;
-  if(nationalId && nationalId.length===14) return res.json({verified:true});
-  res.status(400).json({verified:false});
+// ---------- leads ----------
+app.post('/api/leads', limit('lead', 10, 3600e3), (req, res) => {
+  const phone = clean(req.body.phone, 11);
+  if (!PHONE.test(phone)) return res.status(400).json({ error: 'رقم الموبايل لازم يكون مصري (01xxxxxxxxx)' });
+  if (!S.leads.some((l) => l.phone === phone)) { S.leads.push({ phone, at: new Date().toISOString() }); store.save(); }
+  res.json({ ok: true });
 });
 
-const isAdmin = (req,res,next)=>{ if(!process.env.ADMIN_KEY || req.headers['x-admin-key']!==process.env.ADMIN_KEY) return res.status(403).json({error:'not admin'}); next(); };
-app.get('/api/admin/stats', isAdmin, (req,res)=>{
-  const revenue = bookings.reduce((s,b)=>s+b.total*0.15,0);
-  const gmv = bookings.reduce((s,b)=>s+b.total,0);
-  res.json({users: users.length, items: items.length, bookings: bookings.length, revenue, gmv, leads: leads.length});
+// ---------- admin ----------
+app.get('/api/admin/stats', isAdmin, (req, res) => {
+  const real = S.bookings.filter((b) => !b.demoItem);
+  const live = real.filter((b) => b.status !== 'CANCELLED');
+  res.json({
+    mode: PAYMENT_MODE, storage: app.locals.storage,
+    users: S.users.length, items: S.items.filter((i) => !i.demo).length, demoItems: S.items.filter((i) => i.demo).length,
+    bookings: S.bookings.length, active: S.bookings.filter((b) => b.status === 'CONFIRMED').length,
+    gmv: live.reduce((s, b) => s + b.rent, 0), revenue: real.filter((b) => b.status === 'COMPLETED').reduce((s, b) => s + b.commission, 0),
+    leads: S.leads.length, pendingVerifications: S.users.filter((u) => u.verification === 'pending').length,
+    perDay: Array.from({ length: 7 }, (_, k) => { const d = addDays(today(), k - 6); return { day: d, count: S.bookings.filter((b) => b.createdAt.slice(0, 10) === d).length }; }),
+  });
 });
-app.get('/api/admin/bookings', isAdmin, (req,res)=> res.json(bookings));
-app.get('/api/admin/users', isAdmin, (req,res)=> res.json(users));
-app.post('/api/admin/ban/:id', isAdmin, (req,res)=>{ users = users.map(u=> u.id===req.params.id ? {...u, banned:true} : u); res.json({ok:true}); });
-app.post('/api/admin/refund/:id', isAdmin, (req,res)=>{ bookings = bookings.filter(b=>b.id!==req.params.id); res.json({ok:true}); });
+app.get('/api/admin/bookings', isAdmin, (req, res) => res.json(S.bookings));
+app.get('/api/admin/users', isAdmin, (req, res) => res.json(S.users.map((u) => ({ ...publicUser(u), banned: u.banned, items: S.items.filter((i) => i.ownerId === u.id).length, bookings: S.bookings.filter((b) => b.renterId === u.id).length }))));
+app.get('/api/admin/leads', isAdmin, (req, res) => res.json(S.leads));
+app.post('/api/admin/users/:id/:action', isAdmin, (req, res) => {
+  const u = S.users.find((x) => x.id === req.params.id); if (!u) return res.status(404).json({ error: 'مش موجود' });
+  const a = req.params.action;
+  if (a === 'ban') u.banned = true; else if (a === 'unban') u.banned = false;
+  else if (a === 'approve') u.verification = 'approved'; else if (a === 'reject') u.verification = 'none';
+  else return res.status(400).json({ error: 'إجراء غير معروف' });
+  store.save(); res.json({ ok: true });
+});
+app.post('/api/admin/bookings/:id/cancel', isAdmin, (req, res) => {
+  const b = S.bookings.find((x) => x.id === req.params.id);
+  if (!b || b.status !== 'CONFIRMED') return res.status(409).json({ error: 'الحجز مش نشط' });
+  settle(b, 'CANCELLED'); store.save(); res.json({ ok: true });
+});
+app.delete('/api/admin/items/:id', isAdmin, (req, res) => { S.items = S.items.filter((i) => i.id !== req.params.id); store.save(); res.json({ ok: true }); });
 
-app.listen(process.env.PORT||5000, ()=> console.log('E3AR Backend Running'));
+// ---------- sample listings (clearly flagged as demo) ----------
+function seed() {
+  if (S.seeded) return;
+  const img = (id) => `https://images.unsplash.com/${id}?w=700&auto=format&fit=crop`;
+  const mk = (title, category, price, deposit, location, desc, image) => ({ id: uid(), title, category, price, deposit, location, desc, image, ownerId: 'sample', ownerName: 'عرض تجريبي', demo: true, createdAt: new Date().toISOString() });
+  S.items.push(
+    mk('كاميرا Canon R50', 'كاميرات', 350, 500, 'المعادي', 'كاميرا ميرورليس مع بطاريتين', img('photo-1516035069371-29a1b244cc32')),
+    mk('PS5 مع دراعين', 'جيمنج', 400, 600, 'مدينة نصر', 'جهاز مع دراعين', img('photo-1606813907291-d86efa9b94db')),
+    mk('دريل بوش', 'أدوات', 120, 150, 'أكتوبر', 'دريل مع شنطة مقاسات', img('photo-1504148455328-c376907d081c')),
+    mk('بدلة رجالي كلاسيك', 'مناسبات', 250, 200, 'المهندسين', 'مقاس L', img('photo-1594938298603-c8148c4dae35')),
+    mk('هيونداي إلنترا 2022', 'سيارات', 900, 2000, 'التجمع', 'أوتوماتيك', img('photo-1621007947382-bb3c3994e3fb')),
+    mk('آيفون 15 برو', 'إلكترونيات', 500, 1000, 'زايد', 'للتصوير والفلوج', img('photo-1592750475338-74b7b21085ab'))
+  );
+  S.seeded = true; store.save();
+}
+
+(async () => {
+  if (!process.env.JWT_SECRET) { console.error('JWT_SECRET missing'); process.exit(1); }
+  app.locals.storage = await store.init();
+  S = store.get(); seed();
+  app.listen(process.env.PORT || 5000, () => console.log('E3AR backend up, storage:', app.locals.storage));
+})();
+process.on('SIGTERM', async () => { try { await store.flush(); } catch (e) {} process.exit(0); });
