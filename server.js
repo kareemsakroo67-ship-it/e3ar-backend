@@ -287,6 +287,64 @@ app.post('/api/admin/bookings/:id/cancel', isAdmin, (req, res) => {
 });
 app.delete('/api/admin/items/:id', isAdmin, (req, res) => { S.items = S.items.filter((i) => i.id !== req.params.id); store.save(); res.json({ ok: true }); });
 
+
+// ---------- reverse requests ("عايز أستأجر") ----------
+const LOC3 = /^[^-]{2,30} - [^-]{1,30} - [^-]{1,30}$/;
+function softAuth(req, res, next) {
+  try { const p = jwt.verify((req.headers.authorization || '').replace(/^Bearer /, ''), process.env.JWT_SECRET); const u = S.users.find((x) => x.id === p.id); if (u && !u.banned) req.user = u; } catch (e) {}
+  next();
+}
+const offerPublic = (o) => ({ id: o.id, userName: o.userName, verified: (S.users.find((x) => x.id === o.userId) || {}).verification === 'approved', price: o.price, note: o.note, itemId: o.itemId || null, itemTitle: o.itemTitle || null, createdAt: o.createdAt });
+const reqPublic = (r, me) => {
+  const mine = !!me && r.userId === me.id;
+  return { id: r.id, title: r.title, category: r.category, location: r.location, needDate: r.needDate, budget: r.budget, note: r.note, userName: r.userName, status: r.status, createdAt: r.createdAt, offersCount: r.offers.length, mine, myOffer: !!me && r.offers.some((o) => o.userId === me.id), offers: mine ? r.offers.map(offerPublic) : undefined };
+};
+app.get('/api/requests', softAuth, (req, res) => {
+  const { category, gov, mk, area } = req.query; const t = today();
+  const part = (r, n) => String(r.location || '').split(' - ')[n];
+  let f = (S.requests || []).filter((r) => r.status === 'open' && r.needDate >= t);
+  if (category && category !== 'الكل') f = f.filter((r) => r.category === category);
+  if (gov) f = f.filter((r) => part(r, 0) === String(gov));
+  if (mk) f = f.filter((r) => part(r, 1) === String(mk));
+  if (area) f = f.filter((r) => part(r, 2) === String(area));
+  res.json(f.slice().reverse().slice(0, 60).map((r) => reqPublic(r, req.user)));
+});
+app.post('/api/requests', auth, limit('rq', 8, 3600e3), (req, res) => {
+  S.requests = S.requests || [];
+  const b = req.body || {};
+  const title = clean(b.title, 80), note = clean(b.note, 300), location = clean(b.location, 90);
+  if (title.length < 3) return res.status(400).json({ error: 'اكتب إنت محتاج إيه' });
+  if (!CATEGORIES.includes(b.category)) return res.status(400).json({ error: 'اختار التصنيف' });
+  if (!LOC3.test(location)) return res.status(400).json({ error: 'اختار المحافظة والمركز والمنطقة' });
+  const needDate = String(b.needDate || '');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(needDate) || needDate < today() || needDate > addDays(today(), 180)) return res.status(400).json({ error: 'اختار تاريخ صح' });
+  const budget = b.budget === '' || b.budget == null ? null : Math.round(Number(b.budget));
+  if (budget != null && !(budget >= 1 && budget <= 1000000)) return res.status(400).json({ error: 'الميزانية مش مظبوطة' });
+  if (S.requests.filter((r) => r.userId === req.user.id && r.status === 'open' && r.needDate >= today()).length >= 3) return res.status(400).json({ error: 'عندك 3 طلبات مفتوحة. اقفل واحد الأول' });
+  const r = { id: uid(), userId: req.user.id, userName: req.user.name, title, category: b.category, location, needDate, budget, note, status: 'open', offers: [], createdAt: new Date().toISOString() };
+  S.requests.push(r); store.save();
+  res.json(reqPublic(r, req.user));
+});
+app.post('/api/requests/:id/offers', auth, limit('off', 20, 3600e3), (req, res) => {
+  const r = (S.requests || []).find((x) => x.id === req.params.id);
+  if (!r || r.status !== 'open' || r.needDate < today()) return res.status(404).json({ error: 'الطلب مش متاح' });
+  if (r.userId === req.user.id) return res.status(400).json({ error: 'ده طلبك إنت' });
+  const price = Math.round(Number(req.body.price));
+  if (!(price >= 1 && price <= 1000000)) return res.status(400).json({ error: 'اكتب سعر اليوم' });
+  let item = null;
+  if (req.body.itemId) { item = S.items.find((i) => i.id === req.body.itemId && i.ownerId === req.user.id); if (!item) return res.status(400).json({ error: 'المنتج ده مش بتاعك' }); }
+  const o = { id: uid(), userId: req.user.id, userName: req.user.name, price, note: clean(req.body.note, 200), itemId: item ? item.id : null, itemTitle: item ? item.title : null, createdAt: new Date().toISOString() };
+  const ix = r.offers.findIndex((x) => x.userId === req.user.id);
+  if (ix >= 0) r.offers[ix] = o; else r.offers.push(o);
+  store.save(); res.json({ ok: true });
+});
+app.post('/api/requests/:id/close', auth, (req, res) => {
+  const r = (S.requests || []).find((x) => x.id === req.params.id && x.userId === req.user.id);
+  if (!r) return res.status(404).json({ error: 'مش موجود' });
+  r.status = 'closed'; store.save(); res.json({ ok: true });
+});
+app.get('/api/my/requests', auth, (req, res) => res.json((S.requests || []).filter((r) => r.userId === req.user.id).slice().reverse().map((r) => reqPublic(r, req.user))));
+
 // ---------- sample listings (clearly flagged as demo) ----------
 function seed() {
   if (S.seeded) return;
