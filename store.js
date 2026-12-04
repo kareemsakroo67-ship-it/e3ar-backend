@@ -17,6 +17,7 @@ async function init() {
       ssl: /railway\.internal/.test(process.env.DATABASE_URL) ? false : { rejectUnauthorized: false },
     });
     await pool.query('CREATE TABLE IF NOT EXISTS kv (key text PRIMARY KEY, val jsonb NOT NULL)');
+    await pool.query('CREATE TABLE IF NOT EXISTS images (id text PRIMARY KEY, mime text NOT NULL, data bytea NOT NULL, created_at timestamptz DEFAULT now())');
     const r = await pool.query("SELECT val FROM kv WHERE key='state'");
     if (r.rows[0]) state = { ...EMPTY(), ...r.rows[0].val };
     return 'postgres';
@@ -49,4 +50,21 @@ function save() {
   }, 300);
 }
 
-module.exports = { init, save, flush, get: () => state };
+// Images: bytea rows in Postgres, or files next to the JSON state.
+async function saveImage(id, mime, buf) {
+  if (pool) return pool.query('INSERT INTO images(id,mime,data) VALUES($1,$2,$3)', [id, mime, buf]);
+  const dir = path.join(path.dirname(file), 'img'); fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, id + '.jpg'), buf);
+}
+async function getImage(id) {
+  if (!/^[a-f0-9]{16}$/.test(id)) return null;
+  if (pool) { const r = await pool.query('SELECT mime,data FROM images WHERE id=$1', [id]); return r.rows[0] ? { mime: r.rows[0].mime, data: r.rows[0].data } : null; }
+  const p = path.join(path.dirname(file), 'img', id + '.jpg');
+  return fs.existsSync(p) ? { mime: 'image/jpeg', data: fs.readFileSync(p) } : null;
+}
+async function deleteImage(id) {
+  if (pool) return pool.query('DELETE FROM images WHERE id=$1', [id]);
+  const p = path.join(path.dirname(file), 'img', id + '.jpg'); if (fs.existsSync(p)) fs.unlinkSync(p);
+}
+
+module.exports = { saveImage, getImage, deleteImage, init, save, flush, get: () => state };
