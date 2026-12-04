@@ -84,7 +84,9 @@ app.get('/api/me', auth, (req, res) => res.json({ user: publicUser(req.user) }))
 
 // ---------- items ----------
 app.get('/api/items', (req, res) => {
-  const { category, q } = req.query; let f = S.items;
+  const { category, q, gov, area } = req.query; let f = S.items;
+  if (gov) f = f.filter((i) => String(i.location || '').startsWith(String(gov)));
+  if (area) f = f.filter((i) => String(i.location || '').endsWith(' - ' + String(area)));
   if (category && category !== 'الكل') f = f.filter((i) => i.category === category);
   if (q) { const s = String(q).toLowerCase(); f = f.filter((i) => (i.title + i.location).toLowerCase().includes(s)); }
   res.json(f.map(publicItem));
@@ -115,7 +117,8 @@ app.post('/api/items', auth, limit('item', 30, 3600e3), async (req, res) => {
   const ids = [];
   try { for (const buf of bufs) { const id = uid(); await store.saveImage(id, 'image/jpeg', buf); ids.push(id); } }
   catch (e) { return res.status(500).json({ error: 'تعذر حفظ الصور' }); }
-  const item = { id: uid(), title, category: b.category, price, deposit, location: clean(b.location, 40) || 'القاهرة', desc: clean(b.desc, 400), images: ids, ownerId: req.user.id, ownerName: req.user.name, demo: false, createdAt: new Date().toISOString() };
+  if (!/^.{2,30} - .{1,30}$/.test(clean(b.location, 60))) return res.status(400).json({ error: 'اختار المحافظة والمنطقة' });
+  const item = { id: uid(), title, category: b.category, price, deposit, location: clean(b.location, 60), desc: clean(b.desc, 400), images: ids, ownerId: req.user.id, ownerName: req.user.name, demo: false, createdAt: new Date().toISOString() };
   S.items.unshift(item); store.save(); res.json(publicItem(item));
 });
 app.get('/api/img/:id', async (req, res) => {
@@ -297,6 +300,11 @@ function seed() {
   );
   S.seeded = true; store.save();
 }
+function migrateLoc() {
+  const m = { 'المعادي': 'القاهرة - المعادي', 'مدينة نصر': 'القاهرة - مدينة نصر', 'أكتوبر': 'الجيزة - 6 أكتوبر', 'المهندسين': 'الجيزة - المهندسين', 'التجمع': 'القاهرة - التجمع الخامس', 'زايد': 'الجيزة - الشيخ زايد' };
+  let ch = false; for (const i of S.items) if (i.demo && m[i.location]) { i.location = m[i.location]; ch = true; }
+  if (ch) store.save();
+}
 
 // ID photos not reviewed within 14 days are deleted and the request is cleared.
 async function purgeStaleDocs() {
@@ -308,7 +316,7 @@ async function purgeStaleDocs() {
 (async () => {
   if (!process.env.JWT_SECRET) { console.error('JWT_SECRET missing'); process.exit(1); }
   app.locals.storage = await store.init();
-  S = store.get(); seed(); purgeStaleDocs(); setInterval(purgeStaleDocs, 6 * 3600e3).unref();
+  S = store.get(); seed(); migrateLoc(); purgeStaleDocs(); setInterval(purgeStaleDocs, 6 * 3600e3).unref();
   app.listen(process.env.PORT || 5000, () => console.log('E3AR backend up, storage:', app.locals.storage));
 })();
 process.on('SIGTERM', async () => { try { await store.flush(); } catch (e) {} process.exit(0); });
