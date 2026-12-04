@@ -84,9 +84,11 @@ app.get('/api/me', auth, (req, res) => res.json({ user: publicUser(req.user) }))
 
 // ---------- items ----------
 app.get('/api/items', (req, res) => {
-  const { category, q, gov, area } = req.query; let f = S.items;
-  if (gov) f = f.filter((i) => String(i.location || '').startsWith(String(gov)));
-  if (area) f = f.filter((i) => String(i.location || '').endsWith(' - ' + String(area)));
+  const { category, q, gov, mk, area } = req.query; let f = S.items;
+  const part = (i, n) => String(i.location || '').split(' - ')[n];
+  if (gov) f = f.filter((i) => part(i, 0) === String(gov));
+  if (mk) f = f.filter((i) => part(i, 1) === String(mk));
+  if (area) f = f.filter((i) => part(i, 2) === String(area));
   if (category && category !== 'الكل') f = f.filter((i) => i.category === category);
   if (q) { const s = String(q).toLowerCase(); f = f.filter((i) => (i.title + i.location).toLowerCase().includes(s)); }
   res.json(f.map(publicItem));
@@ -117,7 +119,7 @@ app.post('/api/items', auth, limit('item', 30, 3600e3), async (req, res) => {
   const ids = [];
   try { for (const buf of bufs) { const id = uid(); await store.saveImage(id, 'image/jpeg', buf); ids.push(id); } }
   catch (e) { return res.status(500).json({ error: 'تعذر حفظ الصور' }); }
-  if (!/^.{2,30} - .{1,30}$/.test(clean(b.location, 60))) return res.status(400).json({ error: 'اختار المحافظة والمنطقة' });
+  if (!/^[^-]{2,30} - [^-]{1,30} - [^-]{1,30}$/.test(clean(b.location, 60))) return res.status(400).json({ error: 'اختار المحافظة والمنطقة' });
   const item = { id: uid(), title, category: b.category, price, deposit, location: clean(b.location, 60), desc: clean(b.desc, 400), images: ids, ownerId: req.user.id, ownerName: req.user.name, demo: false, createdAt: new Date().toISOString() };
   S.items.unshift(item); store.save(); res.json(publicItem(item));
 });
@@ -301,7 +303,8 @@ function seed() {
   S.seeded = true; store.save();
 }
 function migrateLoc() {
-  const m = { 'المعادي': 'القاهرة - المعادي', 'مدينة نصر': 'القاهرة - مدينة نصر', 'أكتوبر': 'الجيزة - 6 أكتوبر', 'المهندسين': 'الجيزة - المهندسين', 'التجمع': 'القاهرة - التجمع الخامس', 'زايد': 'الجيزة - الشيخ زايد' };
+  const m = { 'المعادي': 'القاهرة - المعادي - دجلة', 'مدينة نصر': 'القاهرة - مدينة نصر - الحي السابع', 'أكتوبر': 'الجيزة - 6 أكتوبر - الحي المتميز', 'المهندسين': 'الجيزة - الدقي - المهندسين', 'التجمع': 'القاهرة - التجمع الخامس - الحي الأول', 'زايد': 'الجيزة - الشيخ زايد - الحي الأول' };
+  const m2 = { 'القاهرة - المعادي': m['المعادي'], 'القاهرة - مدينة نصر': m['مدينة نصر'], 'الجيزة - 6 أكتوبر': m['أكتوبر'], 'القاهرة - التجمع الخامس': m['التجمع'], 'الجيزة - الشيخ زايد': m['زايد'], 'الجيزة - المهندسين': m['المهندسين'] }; Object.assign(m, m2);
   let ch = false; for (const i of S.items) if (i.demo && m[i.location]) { i.location = m[i.location]; ch = true; }
   if (ch) store.save();
 }
