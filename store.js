@@ -52,20 +52,24 @@ function save() {
 }
 
 // Images: bytea rows in Postgres, or files next to the JSON state.
+const EXT = { 'video/mp4': '.mp4', 'video/webm': '.webm' };
 async function saveImage(id, mime, buf) {
   if (pool) return pool.query('INSERT INTO images(id,mime,data) VALUES($1,$2,$3)', [id, mime, buf]);
   const dir = path.join(path.dirname(file), 'img'); fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, id + '.jpg'), buf);
+  fs.writeFileSync(path.join(dir, id + (EXT[mime] || '.jpg')), buf);
 }
 async function getImage(id) {
   if (!/^[a-f0-9]{16}$/.test(id)) return null;
   if (pool) { const r = await pool.query('SELECT mime,data FROM images WHERE id=$1', [id]); return r.rows[0] ? { mime: r.rows[0].mime, data: r.rows[0].data } : null; }
-  const p = path.join(path.dirname(file), 'img', id + '.jpg');
-  return fs.existsSync(p) ? { mime: 'image/jpeg', data: fs.readFileSync(p) } : null;
+  for (const [mime, ext] of [['image/jpeg', '.jpg'], ['video/mp4', '.mp4'], ['video/webm', '.webm']]) {
+    const p = path.join(path.dirname(file), 'img', id + ext);
+    if (fs.existsSync(p)) return { mime, data: fs.readFileSync(p) };
+  }
+  return null;
 }
 async function deleteImage(id) {
   if (pool) return pool.query('DELETE FROM images WHERE id=$1', [id]);
-  const p = path.join(path.dirname(file), 'img', id + '.jpg'); if (fs.existsSync(p)) fs.unlinkSync(p);
+  for (const ext of ['.jpg', '.mp4', '.webm']) { const p = path.join(path.dirname(file), 'img', id + ext); if (fs.existsSync(p)) fs.unlinkSync(p); }
 }
 
 // Private ID documents: never served by the public image route. Admin-only reads.
