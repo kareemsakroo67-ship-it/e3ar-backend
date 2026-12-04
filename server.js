@@ -139,7 +139,13 @@ app.delete('/api/items/:id', auth, (req, res) => {
 app.get('/api/my/items', auth, (req, res) => res.json(S.items.filter((i) => i.ownerId === req.user.id).map(publicItem)));
 
 // ---------- bookings (escrow: held until the owner confirms return) ----------
-const bookingView = (b) => ({ ...b, ownerPhone: undefined });
+const HO_TTL = 48 * 3600e3;
+const hoStage = (b, st, me) => {
+  const h = b.ho && b.ho[st]; if (!h) return null;
+  const live = !h.confirmedAt && h.code && Date.now() - h.createdAt < HO_TTL;
+  return { photos: (h.photos || []).length, at: new Date(h.createdAt).toISOString(), confirmed: !!h.confirmedAt, confirmedAt: h.confirmedAt || null, pending: !!live, code: live && me && h.byId === me.id ? h.code : undefined };
+};
+const bookingView = (b, me) => { const { ho, ownerPhone, ...rest } = b; return { ...rest, handover: { pickup: hoStage(b, 'pickup', me), ret: hoStage(b, 'return', me) } }; };
 app.post('/api/bookings', auth, limit('book', 30, 3600e3), (req, res) => {
   const item = S.items.find((x) => x.id === req.body.itemId);
   if (!item) return res.status(404).json({ error: 'المنتج مش موجود' });
@@ -170,19 +176,83 @@ app.post('/api/bookings/:id/complete', auth, (req, res) => {
   if (!b || b.ownerId !== req.user.id) return res.status(404).json({ error: 'مش موجود' });
   if (b.status !== 'CONFIRMED') return res.status(409).json({ error: 'الحجز مش نشط' });
   if (b.start > today()) return res.status(409).json({ error: 'الحجز لسه ما بدأش' });
-  settle(b, 'COMPLETED'); store.save(); res.json({ booking: b });
+  settle(b, 'COMPLETED'); store.save(); res.json({ booking: bookingView(b, req.user) });
 });
 app.post('/api/bookings/:id/cancel', auth, (req, res) => {
   const b = S.bookings.find((x) => x.id === req.params.id);
   if (!b || (b.renterId !== req.user.id && b.ownerId !== req.user.id)) return res.status(404).json({ error: 'مش موجود' });
   if (b.status !== 'CONFIRMED') return res.status(409).json({ error: 'الحجز مش نشط' });
   if (b.renterId === req.user.id && b.ownerId !== req.user.id && b.start <= today()) return res.status(409).json({ error: 'الإلغاء متاح قبل يوم البداية بس' });
-  settle(b, 'CANCELLED'); store.save(); res.json({ booking: b, wallet: req.user.wallet });
+  settle(b, 'CANCELLED'); store.save(); res.json({ booking: bookingView(b, req.user), wallet: req.user.wallet });
 });
 app.get('/api/my/bookings', auth, (req, res) => res.json({
-  rented: S.bookings.filter((b) => b.renterId === req.user.id).map(bookingView),
-  received: S.bookings.filter((b) => b.ownerId === req.user.id).map(bookingView),
+  rented: S.bookings.filter((b) => b.renterId === req.user.id).map((b) => bookingView(b, req.user)),
+  received: S.bookings.filter((b) => b.ownerId === req.user.id).map((b) => bookingView(b, req.user)),
 }));
+
+// ---------- QR handover with condition photos ----------
+// Pickup: the owner photographs the item and shows a QR; the renter confirms.
+// Return: the renter photographs the item and shows a QR; the owner confirms, which releases the escrow.
+const HO_MAX = 220 * 1024;
+const hoCode = () => { const A = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; let s = ''; for (let i = 0; i < 8; i++) s += A[crypto.randomInt(A.length)]; return s; };
+const hoFind = (code) => { const c = String(code || '').toUpperCase().replace(/[^A-Z0-9]/g, ''); if (c.length !== 8) return null; for (const b of S.bookings) for (const st of ['pickup', 'return']) { const h = b.ho && b.ho[st]; if (h && h.code === c && !h.confirmedAt) return { b, st, h }; } return null; };
+const hoParty = (b, st) => (st === 'pickup' ? b.renterId : b.ownerId); // who receives the item and confirms
+app.post('/api/bookings/:id/handover', auth, limit('ho', 20, 3600e3), async (req, res) => {
+  try {
+    const b = S.bookings.find((x) => x.id === req.params.id);
+    if (!b || (b.ownerId !== req.user.id && b.renterId !== req.user.id)) return res.status(404).json({ error: 'مش موجود' });
+    const st = req.body.stage === 'return' ? 'return' : 'pickup';
+    if (b.status !== 'CONFIRMED') return res.status(409).json({ error: 'الحجز مش نشط' });
+    if (st === 'pickup' && (b.ownerId !== req.user.id || b.start > today())) return res.status(409).json({ error: 'التسليم من المالك يوم بداية الحجز أو بعده' });
+    if (st === 'return' && (b.renterId !== req.user.id || !(b.ho && b.ho.pickup && b.ho.pickup.confirmedAt))) return res.status(409).json({ error: 'الرجوع من المستأجر بعد تأكيد الاستلام' });
+    b.ho = b.ho || {};
+    if (b.ho[st] && b.ho[st].confirmedAt) return res.status(409).json({ error: 'المرحلة دي اتأكدت قبل كده' });
+    const list = Array.isArray(req.body.photos) ? req.body.photos : [];
+    if (list.length < 1 || list.length > 4) return res.status(400).json({ error: 'صوّر من 1 لـ 4 صور' });
+    const bufs = [];
+    for (const p of list) { const m = /^data:image\/jpeg;base64,([A-Za-z0-9+/=]+)$/.exec(String(p || '')); if (!m) return res.status(400).json({ error: 'صورة غير صالحة' }); const buf = Buffer.from(m[1], 'base64'); if (buf.length > HO_MAX || buf[0] !== 0xff || buf[1] !== 0xd8) return res.status(400).json({ error: 'الصورة كبيرة أو مش JPEG' }); bufs.push(buf); }
+    if (b.ho[st]) for (const id of b.ho[st].photos || []) await store.deleteImage(id).catch(() => {});
+    const ids = [];
+    for (const buf of bufs) { const id = uid(); await store.saveImage(id, 'image/jpeg', buf); ids.push(id); }
+    b.ho[st] = { photos: ids, byId: req.user.id, code: hoCode(), createdAt: Date.now() };
+    store.save();
+    res.json({ code: b.ho[st].code, expiresInHours: 48 });
+  } catch (e) { res.status(500).json({ error: 'حصلت مشكلة، جرّب تاني' }); }
+});
+app.get('/api/handover/:code', auth, limit('hoq', 30, 3600e3), (req, res) => {
+  const f = hoFind(req.params.code);
+  if (!f || Date.now() - f.h.createdAt > HO_TTL || hoParty(f.b, f.st) !== req.user.id) return res.status(404).json({ error: 'الكود غلط أو منتهي أو مش ليك' });
+  res.json({ bookingId: f.b.id, stage: f.st, itemTitle: f.b.itemTitle, from: f.st === 'pickup' ? f.b.ownerName : f.b.renterName, photos: f.h.photos.length, at: new Date(f.h.createdAt).toISOString() });
+});
+app.post('/api/handover/:code/confirm', auth, limit('hoc', 20, 3600e3), (req, res) => {
+  const f = hoFind(req.params.code);
+  if (!f || Date.now() - f.h.createdAt > HO_TTL || hoParty(f.b, f.st) !== req.user.id) return res.status(404).json({ error: 'الكود غلط أو منتهي أو مش ليك' });
+  if (f.b.status !== 'CONFIRMED') return res.status(409).json({ error: 'الحجز مش نشط' });
+  f.h.confirmedAt = new Date().toISOString(); f.h.code = null;
+  if (f.st === 'return') settle(f.b, 'COMPLETED');
+  store.save(); res.json({ ok: true, stage: f.st, settled: f.st === 'return' });
+});
+app.get('/api/bookings/:id/photos/:stage/:n', auth, async (req, res) => {
+  try {
+    const b = S.bookings.find((x) => x.id === req.params.id);
+    if (!b || (b.ownerId !== req.user.id && b.renterId !== req.user.id)) return res.status(404).end();
+    const st = req.params.stage === 'return' ? 'return' : 'pickup';
+    const h = b.ho && b.ho[st]; const id = h && h.photos && h.photos[Number(req.params.n)];
+    if (!id) return res.status(404).end();
+    const im = await store.getImage(id); if (!im) return res.status(404).end();
+    res.set({ 'Content-Type': 'image/jpeg', 'Cache-Control': 'private, no-store' }).send(im.data);
+  } catch (e) { res.status(500).end(); }
+});
+async function purgeHandover() {
+  try {
+    const cut = Date.now() - 30 * 86400e3; let ch = false;
+    for (const b of S.bookings) {
+      if (!b.ho || !b.settledAt || new Date(b.settledAt).getTime() > cut) continue;
+      for (const st of ['pickup', 'return']) { const h = b.ho[st]; if (h && h.photos && h.photos.length) { for (const id of h.photos) await store.deleteImage(id).catch(() => {}); h.photos = []; ch = true; } }
+    }
+    if (ch) store.save();
+  } catch (e) {}
+}
 app.get('/api/my/transactions', auth, (req, res) => res.json(S.tx.filter((t) => t.userId === req.user.id).slice(-50).reverse()));
 
 // ---------- wallet ----------
@@ -377,7 +447,7 @@ async function purgeStaleDocs() {
 (async () => {
   if (!process.env.JWT_SECRET) { console.error('JWT_SECRET missing'); process.exit(1); }
   app.locals.storage = await store.init();
-  S = store.get(); seed(); migrateLoc(); purgeStaleDocs(); setInterval(purgeStaleDocs, 6 * 3600e3).unref();
+  S = store.get(); seed(); migrateLoc(); purgeStaleDocs(); purgeHandover(); setInterval(purgeHandover, 6 * 3600e3).unref(); setInterval(purgeStaleDocs, 6 * 3600e3).unref();
   app.listen(process.env.PORT || 5000, () => console.log('E3AR backend up, storage:', app.locals.storage));
 })();
 process.on('SIGTERM', async () => { try { await store.flush(); } catch (e) {} process.exit(0); });
