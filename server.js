@@ -461,6 +461,8 @@ app.post('/api/admin/bookings/:id/cancel', isAdmin, (req, res) => {
   if (!b || b.status !== 'CONFIRMED') return res.status(409).json({ error: 'الحجز مش نشط' });
   settle(b, 'CANCELLED'); store.save(); res.json({ ok: true });
 });
+// Read-only export of the in-memory state for backups (admin key required).
+app.get('/api/admin/export', isAdmin, (req, res) => res.json(S));
 app.delete('/api/admin/items/:id', isAdmin, (req, res) => { const it = S.items.find((i) => i.id === req.params.id); if (it) (it.images || []).concat(it.video ? [it.video] : []).forEach((x) => store.deleteImage(x).catch(() => {})); S.items = S.items.filter((i) => i.id !== req.params.id); store.save(); res.json({ ok: true }); });
 
 
