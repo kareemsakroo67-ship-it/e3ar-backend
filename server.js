@@ -35,7 +35,25 @@ const limit = (name, max, ms) => (req, res, next) => {
 setInterval(() => hits.clear(), 3600e3).unref();
 
 const publicUser = (u) => ({ id: u.id, name: u.name, phone: u.phone, wallet: u.wallet, verification: u.verification, createdAt: u.createdAt });
-const publicItem = (i) => ({ id: i.id, title: i.title, category: i.category, price: i.price, deposit: i.deposit, location: i.location, desc: i.desc, image: i.images && i.images.length ? '/api/img/' + i.images[0] : i.image, images: (i.images || []).map((x) => '/api/img/' + x), ownerId: i.ownerId, ownerName: i.ownerName, demo: !!i.demo, ownerVerified: ownerVerified(i), createdAt: i.createdAt });
+// Trust score: computed only from recorded events, never typed in. Shown only when there is something to show.
+//   +40 verified ID, +5 per completed booking (max 10 counted, as owner or renter), +10 member 30+ days,
+//   -15 per booking the owner cancelled after it was confirmed. Clamped 0..100.
+let _trustAt = 0, _trustMap = new Map();
+const trustOf = (userId) => {
+  if (Date.now() - _trustAt > 20e3) { _trustMap = new Map(); _trustAt = Date.now(); }
+  if (_trustMap.has(userId)) return _trustMap.get(userId);
+  const u = S.users.find((x) => x.id === userId); if (!u) return null;
+  let deals = 0, cancels = 0;
+  for (const b of S.bookings) {
+    if (b.status === 'COMPLETED' && (b.ownerId === userId || b.renterId === userId)) deals++;
+    if (b.status === 'CANCELLED' && b.ownerId === userId && b.cancelledBy === userId) cancels++;
+  }
+  const verified = u.verification === 'approved', days = Math.floor((Date.now() - Date.parse(u.createdAt)) / 864e5);
+  const score = Math.max(0, Math.min(100, (verified ? 40 : 0) + Math.min(deals, 10) * 5 + (days >= 30 ? 10 : 0) - 15 * cancels));
+  const t = { score, deals, cancels, verified, days, shown: deals > 0 || verified };
+  _trustMap.set(userId, t); return t;
+};
+const publicItem = (i) => ({ ownerTrust: i.demo ? null : trustOf(i.ownerId), id: i.id, title: i.title, category: i.category, price: i.price, deposit: i.deposit, location: i.location, desc: i.desc, image: i.images && i.images.length ? '/api/img/' + i.images[0] : i.image, images: (i.images || []).map((x) => '/api/img/' + x), ownerId: i.ownerId, ownerName: i.ownerName, demo: !!i.demo, ownerVerified: ownerVerified(i), createdAt: i.createdAt });
 const ownerVerified = (i) => { const u = S.users.find((x) => x.id === i.ownerId); return !!u && u.verification === 'approved'; };
 
 function auth(req, res, next) {
@@ -80,7 +98,7 @@ app.post('/api/auth/login', limit('login', 20, 900e3), (req, res) => {
   if (u.banned) return res.status(403).json({ error: 'الحساب موقوف' });
   res.json({ user: publicUser(u), token: tokenFor(u) });
 });
-app.get('/api/me', auth, (req, res) => res.json({ user: publicUser(req.user) }));
+app.get('/api/me', auth, (req, res) => res.json({ user: { ...publicUser(req.user), trust: trustOf(req.user.id) } }));
 
 // ---------- items ----------
 app.get('/api/items', (req, res) => {
@@ -182,7 +200,7 @@ const bundleView = (bn, me) => {
   const its = bn.itemIds.map((id) => S.items.find((i) => i.id === id)).filter(Boolean);
   if (its.length < 2) return null;
   const sum = its.reduce((a, i) => a + i.price, 0), dep = its.reduce((a, i) => a + i.deposit, 0);
-  return { id: bn.id, title: bn.title, desc: bn.desc, discount: bn.discount, ownerId: bn.ownerId, ownerName: bn.ownerName, mine: !!(me && me.id === bn.ownerId), ownerVerified: its[0] ? ownerVerified(its[0]) : false, sumPerDay: sum, pricePerDay: Math.round(sum * (100 - bn.discount) / 100), deposit: dep, createdAt: bn.createdAt,
+  return { id: bn.id, title: bn.title, desc: bn.desc, discount: bn.discount, ownerId: bn.ownerId, ownerName: bn.ownerName, mine: !!(me && me.id === bn.ownerId), ownerVerified: its[0] ? ownerVerified(its[0]) : false, ownerTrust: trustOf(bn.ownerId), sumPerDay: sum, pricePerDay: Math.round(sum * (100 - bn.discount) / 100), deposit: dep, createdAt: bn.createdAt,
     items: its.map((i) => ({ id: i.id, title: i.title, price: i.price, image: i.images && i.images.length ? '/api/img/' + i.images[0] : i.image || null })) };
 };
 app.get('/api/bundles', softAuth, (req, res) => res.json((S.bundles || []).map((b) => bundleView(b, req.user)).filter(Boolean)));
@@ -235,7 +253,7 @@ app.post('/api/bookings/:id/cancel', auth, (req, res) => {
   if (!b || (b.renterId !== req.user.id && b.ownerId !== req.user.id)) return res.status(404).json({ error: 'مش موجود' });
   if (b.status !== 'CONFIRMED') return res.status(409).json({ error: 'الحجز مش نشط' });
   if (b.renterId === req.user.id && b.ownerId !== req.user.id && b.start <= today()) return res.status(409).json({ error: 'الإلغاء متاح قبل يوم البداية بس' });
-  settle(b, 'CANCELLED'); store.save(); res.json({ booking: bookingView(b, req.user), wallet: req.user.wallet });
+  b.cancelledBy = req.user.id; settle(b, 'CANCELLED'); store.save(); res.json({ booking: bookingView(b, req.user), wallet: req.user.wallet });
 });
 app.get('/api/my/bookings', auth, (req, res) => res.json({
   rented: S.bookings.filter((b) => b.renterId === req.user.id).map((b) => bookingView(b, req.user)),
